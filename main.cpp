@@ -283,6 +283,16 @@ ProgressResult TryRunNextTwoPhaseAllReduce(CollComm& rank0, CollComm& rank1){
     auto& op0 = rank0.opQueue.front();
     auto& op1 = rank1.opQueue.front();
 
+    if (!op0.allReduceParams || !op1.allReduceParams ||
+    op0.type != OpType::ALLREDUCE || op1.type != OpType::ALLREDUCE) {
+    return ProgressResult::ERROR;
+}
+    if (op0.allReduceParams->count > 0 &&
+    (!op0.allReduceParams->input || !op0.allReduceParams->output ||
+     !op1.allReduceParams->input || !op1.allReduceParams->output)) {
+    return ProgressResult::ERROR;
+}
+
     if (rank0.expand == rank0.head && !TryUnfoldNext(rank0)) {
         return ProgressResult::ERROR;
     }
