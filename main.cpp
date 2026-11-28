@@ -2,6 +2,7 @@
 #include <deque>
 #include <iostream>
 #include <string>
+#include <vector>
 #include "coll_comm.h"
 #include "op_type.h"
 
@@ -50,6 +51,8 @@ bool TryConfirmNext(CollComm& comm){ // 收到完成通知后，回收已展开�
     }
 }
 
+
+
 ProgressResult ExecuteAllReduceSum(const AllReduceParams& rank0, const AllReduceParams& rank1, std::size_t& next0 , std::size_t& next1, FaultPoint& faultPoint){
     if (next0 != next1 || next0 > rank0.count) {
     return ProgressResult::ERROR;
@@ -89,7 +92,7 @@ ProgressResult ExecuteAllReduceSum(const AllReduceParams& rank0, const AllReduce
     return ProgressResult::COMPLETED;
 }
 
-ProgressResult TryRunNextAllReduce(CollComm& rank0, CollComm& rank1, FaultPoint& failOnce){
+ProgressResult TryRunNextAllReduce(CollComm& rank0, CollComm& rank1, FaultPoint& failOnce){ // 调度层面的AllReduce
 
     if (!rank0.ready || !rank1.ready || // 是否已经初始化
     rank0.config.group != rank1.config.group || // 是否属于同一个通信域
@@ -144,7 +147,7 @@ ProgressResult TryRunNextAllReduce(CollComm& rank0, CollComm& rank1, FaultPoint&
     return ProgressResult::ERROR;
 }
 
-ProgressResult RunAllReduceWithOneRetry(CollComm& rank0,CollComm& rank1, FaultPoint& faultpoint){
+ProgressResult RunAllReduceWithOneRetry(CollComm& rank0,CollComm& rank1, FaultPoint& faultpoint){ // 测试一次重传
     ProgressResult result = TryRunNextAllReduce(rank0, rank1, faultpoint);
     if(result == ProgressResult::RETRYABLE_ERROR){
         result = TryRunNextAllReduce(rank0, rank1, faultpoint);
@@ -155,6 +158,8 @@ ProgressResult RunAllReduceWithOneRetry(CollComm& rank0,CollComm& rank1, FaultPo
     }
 }
 
+
+// 分步计算 Allreduce = ReduceScatter + Allgather
 bool ExecuteReduceScatterSum(const AllReduceParams& rank0, const AllReduceParams& rank1){
     
     if (rank0.count != rank1.count ||
@@ -170,20 +175,171 @@ bool ExecuteReduceScatterSum(const AllReduceParams& rank0, const AllReduceParams
 }
 
     std::size_t half = rank0.count / 2;
-    for(std::size_t i =0;i<half;i++){
+    for(std::size_t i = 0;i < half;i++){
         int pre_sum = rank0.input[i] + rank1.input[i];
-        rank0.output[i] = pre_sum;
+        rank0.output[i] = pre_sum; // 前半部分给rank0
 
         int last_sum = rank0.input[half +i] + rank1.input[half+i];
-        rank1.output[i] = last_sum;
+        rank1.output[i] = last_sum; // 后半部分给rank1
     }
     return true;
 
 }
 
-bool ExecuteAllGather(const int* part0, const int* part1,std::size_t partCount, int* output0, int* output1){
-    
+bool RunReduceScatterPhase(OpRecord& op0, OpRecord& op1){
+    if (!op0.allReduceParams || !op1.allReduceParams ||
+    op0.type != OpType::ALLREDUCE || op1.type != OpType::ALLREDUCE ||
+    op0.phase != AllReducePhase::REDUCE_SCATTER ||
+    op1.phase != AllReducePhase::REDUCE_SCATTER) {
+    return false;
 }
+
+    auto scatter0 = *op0.allReduceParams;
+    auto scatter1 = *op1.allReduceParams;
+    if (scatter0.count != scatter1.count || scatter0.count % 2 != 0) {
+        return false;
+}
+    const std::size_t half = scatter0.count / 2;
+    op0.reducedPart.resize(half);
+    op1.reducedPart.resize(half);
+
+    scatter0.output = op0.reducedPart.data();
+    scatter1.output = op1.reducedPart.data();
+    // 指定输出结果要写到哪去
+
+    if(!ExecuteReduceScatterSum(scatter0, scatter1)){
+        return false;
+    }
+
+    op0.phase = AllReducePhase::ALL_GATHER;
+    op1.phase = AllReducePhase::ALL_GATHER;
+    return true;
+}
+
+
+// 得先传一组输入数组进来，然后再用output去接收AllGather过后的数组
+bool ExecuteAllGather(const int* part0, const int* part1,std::size_t partCount, int* output0, int* output1){
+    if (partCount > 0 && (!part0 || !part1 || !output0 || !output1)) {
+    return false;
+    }
+
+    for (std::size_t i = 0; i < partCount; ++i) {
+        output0[i] = part0[i];
+        output1[i] = part0[i];
+
+        output0[partCount + i] = part1[i];
+        output1[partCount + i] = part1[i];
+    }
+
+    return true;
+}
+
+
+bool RunAllGatherPhase(const OpRecord& op0, const OpRecord& op1){
+        if (!op0.allReduceParams || !op1.allReduceParams ||
+        op0.type != OpType::ALLREDUCE ||
+        op1.type != OpType::ALLREDUCE ||
+        op0.phase != AllReducePhase::ALL_GATHER ||
+        op1.phase != AllReducePhase::ALL_GATHER) {
+        return false;
+    }
+    
+    const auto& params0 = *op0.allReduceParams;
+    const auto& params1 = *op1.allReduceParams;
+
+    if (params0.count != params1.count || params0.count % 2 != 0) {
+    return false;
+    }
+
+    const std::size_t half = params0.count / 2;
+    if (op0.reducedPart.size() != half ||
+    op1.reducedPart.size() != half) {
+    return false;
+    }
+
+        return ExecuteAllGather(op0.reducedPart.data(),op1.reducedPart.data(),
+        half,
+        params0.output,
+        params1.output);
+}
+
+ProgressResult TryRunNextTwoPhaseAllReduce(CollComm& rank0, CollComm& rank1){
+    // 1. 检查两个通信域本身是否合法
+    if (!rank0.ready || !rank1.ready ||
+        rank0.config.group != rank1.config.group ||
+        rank0.config.rankSize != 2 || rank1.config.rankSize != 2 ||
+        rank0.config.myRank != 0 || rank1.config.myRank != 1) {
+        return ProgressResult::ERROR;
+    }
+    // 2. 先判空！有一边还没提交算子就等一等
+    if (rank0.opQueue.empty() || rank1.opQueue.empty()) {
+        return ProgressResult::WAITING;
+    }
+    // 3. 检查两边是不是在跑同一轮算子
+    if (rank0.head != rank1.head) {
+        return ProgressResult::ERROR;
+    }
+    
+    auto& op0 = rank0.opQueue.front();
+    auto& op1 = rank1.opQueue.front();
+
+    if (rank0.expand == rank0.head && !TryUnfoldNext(rank0)) {
+        return ProgressResult::ERROR;
+    }
+    if (rank1.expand == rank1.head && !TryUnfoldNext(rank1)) {
+        return ProgressResult::ERROR;
+    }
+    // 如果还没展开 那就再试试看能不能展开
+    if (rank0.expand != rank1.expand) {
+        return ProgressResult::ERROR;
+    }
+
+    if (op0.phase == AllReducePhase::REDUCE_SCATTER && op1.phase == AllReducePhase::REDUCE_SCATTER){
+        if (!RunReduceScatterPhase(op0, op1)) {
+            return ProgressResult::ERROR;
+        }
+        return ProgressResult::IN_PROGRESS;
+    }
+
+    if (op0.phase == AllReducePhase::ALL_GATHER && op1.phase == AllReducePhase::ALL_GATHER) {
+        if (!RunAllGatherPhase(op0, op1)) {
+            return ProgressResult::ERROR;
+        }
+        const bool ok0 = TryConfirmNext(rank0);
+        const bool ok1 = TryConfirmNext(rank1);
+        return (ok0 && ok1) ? ProgressResult::COMPLETED : ProgressResult::ERROR;
+    }
+    return ProgressResult::ERROR;
+
+}
+
+
+bool ExecuteTwoPhaseAllReduce(const AllReduceParams& rank0,const AllReduceParams& rank1){
+    if (rank0.count != rank1.count ||
+    rank0.reduceOp != ReduceOp::SUM ||
+    rank1.reduceOp != ReduceOp::SUM ||
+    rank0.count % 2 != 0) {
+    return false;
+    }
+
+    std::size_t half = rank0.count / 2;
+    std::vector<int> part0(half);
+    std::vector<int> part1(half);
+
+
+    auto scatter0 = rank0;
+    auto scatter1 = rank1;
+    scatter0.output = part0.data(); // data()函数的意思是指向part0存放元素的位置
+    scatter1.output = part1.data();
+    // 先把rank0的输出暂存到一个数组上，目的是为了让后面那个AllGather能够有合适的输入数组
+
+    if(!ExecuteReduceScatterSum(scatter0, scatter1)){
+        return false;
+    }
+
+    return ExecuteAllGather(part0.data(),part1.data(),half, rank0.output,rank1.output);
+}
+
 
 int main() {
 
