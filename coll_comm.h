@@ -1,53 +1,54 @@
 #pragma once
 
 #include <cstddef>
-#include <vector>
-#include <optional>
 #include <deque>
+#include <optional>
 #include <string>
+#include <vector>
 #include "op_type.h"
 
-// ----------------- 算子 ------------------
-class OpRecord { // 表示为某个rank的一次具体提交，保存一次算子请求的信息
+// ----------------- 算子记录 ------------------
+class OpRecord { // 表示某个 rank 的一次具体算子提交记录
 public:
-    OpRecord(const std::string& name) :name(name){}
-    std::string name;
-    std::size_t nextElement = 0;
-    OpType type = OpType::ALLREDUCE;     // 具体算子种类
-    std::optional<AllReduceParams> allReduceParams;  // 这一次 AllReduce 的具体参数
-    AllReducePhase phase = AllReducePhase::REDUCE_SCATTER;
-    std::vector<int> reducedPart; // 已相加后的数据存放
-    std::size_t retainCount = 0; // 保留计数器
-
     OpRecord() = default;
+    explicit OpRecord(const std::string& name) : name(name) {}
+
+    std::string name;
+    OpType type = OpType::ALLREDUCE;
+    std::optional<AllReduceParams> allReduceParams;
+    AllReducePhase phase = AllReducePhase::REDUCE_SCATTER;
+    std::vector<int> reducedPart; // ReduceScatter 阶段暂存的归约结果
+    std::size_t retainCount = 0;  // 保留引用计数：>0 时禁止槽位被回收覆盖
 };
 
-
 // ----------------- 通信域 ------------------
-struct CommConfig{
-    std::string group; // 通讯域的名称
-    int myRank; // 该对象（卡）在这个通信域的组内编号
-    int rankSize; 
-    std::size_t queueCapacity = 0;
-    bool asyncSubmitEnabled = false; // 检查该通信域是否开启异步模式
-}; 
+struct CommConfig {
+    std::string group;               // 通信域名称
+    int myRank = 0;                  // 当前卡在通信域内的编号
+    int rankSize = 0;                // 通信域总卡数
+    std::size_t queueCapacity = 0;   // 环形队列容量
+    bool asyncSubmitEnabled = false; // 是否开启异步提交模式
+};
 
-struct CollComm{ // 一个rank在本地持有的通信域对象,用于记录自己的算子队列和执行进度
+struct CollComm { // 单个 rank 本地持有的通信域状态
     CommConfig config{};
-    std::vector<OpRecord> opQueue; // 每个rank都有自己的队列，并且用下面两个做标记
+    std::vector<OpRecord> opQueue;    // 定长环形算子队列，下标用 pos % opQueue.size()
     std::deque<MicroTask> taskStream; // 模拟底层硬件执行流（SQ / CUDA Stream）
 
-    std::size_t head = 0; // 已经确定执行完成的位置
-    std::size_t expand = 0; // 展开的位置
-    std::size_t reclaimHead = 0;
-    std::size_t tail = 0;
+    std::size_t reclaimHead = 0;      // 已擦除回收、可供新算子复用的边界
+    std::size_t head = 0;             // 已确认执行完成的边界
+    std::size_t expand = 0;           // 已展开进硬件流的边界
+    std::size_t tail = 0;             // 下一次入队写入的位置
 
-    bool ready = false; // 判断是否已经初始化
-
-    bool stopLaunch = false; // 开关为true时，禁止展开新任务
-    std::size_t retryCount = 0; // 统计触发了几次故障重放
+    bool ready = false;               // 是否已完成初始化
+    bool stopLaunch = false;          // 为 true 时禁止继续展开新任务
+    std::size_t retryCount = 0;       // 累计触发故障重放的次数
 
     bool GetAsyncConfig(bool& enabled, std::size_t& capacity) const;
 };
 
 bool InitComm(const CommConfig& config, CollComm& comm);
+bool SubmitAllReduce(CollComm& comm, const AllReduceParams& params);
+bool TryUnfoldNext(CollComm& comm);
+ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1, bool& failOnAllGather);
+bool RecoverFromFault(CollComm& rank0, CollComm& rank1);
