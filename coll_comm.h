@@ -1,15 +1,26 @@
 #pragma once
 
 #include <cstddef>
-#include <deque>
+#include <vector>
+#include <optional>
 #include <string>
+#include "op_type.h"
 
 // ----------------- 算子 ------------------
-class OpRecord { 
+class OpRecord { // 表示为某个rank的一次具体提交，保存一次算子请求的信息
 public:
     OpRecord(const std::string& name) :name(name){}
     std::string name;
+    std::size_t nextElement = 0;
+    OpType type = OpType::ALLREDUCE;     // 具体算子种类
+    std::optional<AllReduceParams> allReduceParams;  // 这一次 AllReduce 的具体参数
+    AllReducePhase phase = AllReducePhase::REDUCE_SCATTER;
+    std::vector<int> reducedPart; // 已相加后的数据存放
+    std::size_t retainCount = 0; // 保留计数器
+
+    OpRecord() = default;
 };
+
 
 // ----------------- 通信域 ------------------
 struct CommConfig{
@@ -22,9 +33,11 @@ struct CommConfig{
 
 struct CollComm{ // 一个rank在本地持有的通信域对象,用于记录自己的算子队列和执行进度
     CommConfig config{};
-    std::deque<OpRecord> opQueue;
+    std::vector<OpRecord> opQueue; // 每个rank都有自己的队列，并且用下面两个做标记
     std::size_t head = 0; // 已经确定执行完成的位置
     std::size_t expand = 0; // 展开的位置
+    std::size_t reclaimHead = 0;
+    std::size_t tail = 0;
     bool ready = false; // 判断是否已经初始化
 
     bool GetAsyncConfig(bool& enabled, std::size_t& capacity) const;
