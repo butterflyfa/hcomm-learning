@@ -1,5 +1,4 @@
 #include <cstddef>
-#include <deque>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -7,17 +6,16 @@
 #include "op_type.h"
 
 bool TryEnqueue(CollComm& comm, const OpRecord& op) {
-    const std::size_t capacity = comm.config.queueCapacity;
-    if (!comm.ready || capacity == 0 || comm.reclaimHead > comm.tail) {
+    if (!comm.ready || comm.opQueue.size() == 0 || comm.reclaimHead > comm.tail) {
         return false;
     }
 
     // 还未被回收的算子数：tail - reclaimHead
-    if (comm.tail - comm.reclaimHead >= capacity) {
+    if (comm.tail - comm.reclaimHead >= comm.opQueue.size()) {
         return false;
     }
 
-    const std::size_t slot = comm.tail % capacity;
+    const std::size_t slot = comm.tail % comm.opQueue.size();
     comm.opQueue[slot] = op;
     ++comm.tail;
     return true;
@@ -291,7 +289,7 @@ ProgressResult TryRunNextTwoPhaseAllReduce(CollComm& rank0, CollComm& rank1){
         return ProgressResult::ERROR;
     }
     // 2. 先判空！有一边还没提交算子就等一等
-    if (rank0.opQueue.empty() || rank1.opQueue.empty()) {
+    if (rank0.head == rank0.tail || rank1.head == rank1.tail) {
         return ProgressResult::WAITING;
     }
     // 3. 检查两边是不是在跑同一轮算子
@@ -299,8 +297,8 @@ ProgressResult TryRunNextTwoPhaseAllReduce(CollComm& rank0, CollComm& rank1){
         return ProgressResult::ERROR;
     }
     
-    auto& op0 = rank0.opQueue.front();
-    auto& op1 = rank1.opQueue.front();
+    auto& op0 = rank0.opQueue[rank0.head % rank0.opQueue.size()];
+    auto& op1 = rank1.opQueue[rank1.head % rank1.opQueue.size()];
 
     if (!op0.allReduceParams || !op1.allReduceParams ||
     op0.type != OpType::ALLREDUCE || op1.type != OpType::ALLREDUCE) {
