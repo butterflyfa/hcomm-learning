@@ -44,6 +44,9 @@ struct CollComm{ // 一个rank在本地持有的通信域对象,用于记录自�
 
     bool ready = false; // 判断是否已经初始化
 
+    bool stopLaunch = false; // 开关为true时，禁止展开新任务
+    std::size_t retryCount = 0; // 统计触发了几次故障重放
+
     bool GetAsyncConfig(bool& enabled, std::size_t& capacity) const;
 };
 
