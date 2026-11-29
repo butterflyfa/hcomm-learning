@@ -37,12 +37,33 @@ bool SubmitAllReduce(CollComm& comm, const AllReduceParams& params){
 
 
 bool TryUnfoldNext(CollComm& comm) {
+    constexpr std::size_t NORMAL_UNFOLD_WINDOW = 2;
+
     if(!comm.ready || comm.opQueue.empty() || comm.expand >= comm.tail){
         return false;
     }
+    if(comm.expand >= comm.tail || comm.expand - comm.head >= NORMAL_UNFOLD_WINDOW){
+        return false;
+    }
 
-    const std::size_t slot = comm.expand % comm.opQueue.size();
-    std::cout << "展开 " << comm.opQueue[slot].name << '\n';
+    const auto& op = comm.opQueue[comm.expand % comm.opQueue.size()];
+    if(op.type != OpType::ALLREDUCE || !op.allReduceParams){
+        return false;
+    }
+
+    const auto& params = *op.allReduceParams;
+
+    if(params.reduceOp != ReduceOp::SUM || params.count % 2 != 0){
+        return false;
+    }
+    if(params.count > 0 && (!params.input || !params.output)) {
+        return false;
+    }
+
+    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::REDUCE_SCATTER});
+    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::ALL_GATHER});
+    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+
     ++comm.expand;
     return true;
 }
@@ -367,8 +388,99 @@ bool ExecuteTwoPhaseAllReduce(const AllReduceParams& rank0,const AllReduceParams
     return ExecuteAllGather(part0.data(),part1.data(),half, rank0.output,rank1.output);
 }
 
+ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1){
+
+    if (!rank0.ready || !rank1.ready ||
+        rank0.opQueue.empty() || rank1.opQueue.empty() ||
+        rank0.config.group != rank1.config.group) {
+        return ProgressResult::ERROR;
+    }
+
+    if(rank0.taskStream.empty() || rank1.taskStream.empty()){
+        return ProgressResult::WAITING;
+    }
+    const MicroTask t0 = rank0.taskStream.front();
+    const MicroTask t1 = rank1.taskStream.front();
+    
+    if(t0.opSeq != t1.opSeq || t0.type != t1.type ||
+    t0.opSeq != rank0.head || t1.opSeq != rank1.head){
+        return ProgressResult::ERROR;
+    }
+
+    auto& op0 = rank0.opQueue[t0.opSeq % rank0.opQueue.size()];
+    auto& op1 = rank1.opQueue[t1.opSeq % rank1.opQueue.size()];
+
+    if(t0.type == MicroTaskType::REDUCE_SCATTER){
+        if(!RunReduceScatterPhase(op0, op1)){
+            return ProgressResult::ERROR;
+        }
+        rank0.taskStream.pop_front();
+        rank1.taskStream.pop_front();
+
+        return ProgressResult::IN_PROGRESS;
+    }
+
+    if (t0.type == MicroTaskType::ALL_GATHER) {
+        if (!RunAllGatherPhase(op0, op1)) {
+            return ProgressResult::ERROR;
+        }
+        rank0.taskStream.pop_front();
+        rank1.taskStream.pop_front();
+        return ProgressResult::IN_PROGRESS;
+    }
+
+    if (t0.type == MicroTaskType::COMPLETE_MARKER) {
+        rank0.taskStream.pop_front();
+        rank1.taskStream.pop_front();
+        // 跑到打卡指令，整个大算子才算彻底完工，推进 head 并回收槽位！
+        const bool ok0 = TryConfirmNext(rank0);
+        const bool ok1 = TryConfirmNext(rank1);
+        return (ok0 && ok1) ? ProgressResult::COMPLETED : ProgressResult::ERROR;
+    }
+    return ProgressResult::ERROR;
+}
 
 int main() {
+    CollComm rank0, rank1;
+    InitComm({"tp_group", 0, 2, 4, true}, rank0);
+    InitComm({"tp_group", 1, 2, 4, true}, rank1);
 
+    int in0[3][4] = {{1, 2, 3, 4}, {10, 20, 30, 40}, {100, 200, 300, 400}};
+    int in1[3][4] = {{1, 1, 1, 1}, {2, 2, 2, 2},     {3, 3, 3, 3}};
+    int out0[3][4] = {};
+    int out1[3][4] = {};
+
+    // 1. 一口气连续提交 3 个 AllReduce 算子 (tail = 3)
+    for (int i = 0; i < 3; ++i) {
+        SubmitAllReduce(rank0, {in0[i], out0[i], 4, ReduceOp::SUM});
+        SubmitAllReduce(rank1, {in1[i], out1[i], 4, ReduceOp::SUM});
+    }
+
+    // 2. 连续尝试展开 3 次：看前 2 次成功，第 3 次被 WINDOW=2 拦住！
+    for (int i = 0; i < 3; ++i) {
+        bool ok0 = TryUnfoldNext(rank0);
+        bool ok1 = TryUnfoldNext(rank1);
+        std::cout << "尝试展开第 " << i << " 单: " << (ok0 && ok1 ? "成功" : "被窗口拦住!")
+                  << " | 当前流内微任务数=" << rank0.taskStream.size() << '\n';
+    }
+
+    // 3. 硬件流一步步往前跑，每跑完一步都试着补展开后面的算子
+    int step = 0;
+    while (rank0.head < rank0.tail) {
+        ProgressResult res = StepTaskStream(rank0, rank1);
+        ++step;
+        std::cout << "硬件执行第 " << step << " 步 -> "
+                  << (res == ProgressResult::COMPLETED ? "【整单打卡完工!】" : "子阶段推进")
+                  << " (head=" << rank0.head << ", reclaimHead=" << rank0.reclaimHead << ")\n";
+
+        // 只要窗口腾出空位，第 2 单就会在这里自动补展开进去！
+        if (TryUnfoldNext(rank0) && TryUnfoldNext(rank1)) {
+            std::cout << "  -> 窗口腾出空位，成功补展开下一单！\n";
+        }
+    }
+
+    std::cout << "第3单最终结果: "
+              << out0[2][0] << ", " << out0[2][1] << ", "
+              << out0[2][2] << ", " << out0[2][3] << '\n';
     return 0;
 }

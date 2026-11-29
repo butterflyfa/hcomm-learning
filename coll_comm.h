@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <vector>
 #include <optional>
+#include <deque>
 #include <string>
 #include "op_type.h"
 
@@ -34,10 +35,13 @@ struct CommConfig{
 struct CollComm{ // 一个rank在本地持有的通信域对象,用于记录自己的算子队列和执行进度
     CommConfig config{};
     std::vector<OpRecord> opQueue; // 每个rank都有自己的队列，并且用下面两个做标记
+    std::deque<MicroTask> taskStream; // 模拟底层硬件执行流（SQ / CUDA Stream）
+
     std::size_t head = 0; // 已经确定执行完成的位置
     std::size_t expand = 0; // 展开的位置
     std::size_t reclaimHead = 0;
     std::size_t tail = 0;
+
     bool ready = false; // 判断是否已经初始化
 
     bool GetAsyncConfig(bool& enabled, std::size_t& capacity) const;
