@@ -13,8 +13,11 @@ bool InitComm(const CommConfig& config, CollComm& comm){
 
     comm.config = config;
     comm.opQueue.clear();
+    comm.opQueue.resize(config.queueCapacity); 
     comm.head = 0;
     comm.expand = 0;
+    comm.reclaimHead = 0;
+    comm.tail = 0;
     comm.ready = true;
     return true;
 };
