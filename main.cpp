@@ -8,10 +8,18 @@
 
 bool TryEnqueue(CollComm& comm, const OpRecord& op) {
     const std::size_t capacity = comm.config.queueCapacity;
-    if (comm.opQueue.size() >= capacity) {
+    if (!comm.ready || capacity == 0 || comm.reclaimHead > comm.tail) {
         return false;
     }
-    comm.opQueue.push_back(op);
+
+    // 还未被回收的算子数：tail - reclaimHead
+    if (comm.tail - comm.reclaimHead >= capacity) {
+        return false;
+    }
+
+    const std::size_t slot = comm.tail % capacity;
+    comm.opQueue[slot] = op;
+    ++comm.tail;
     return true;
 }
 
@@ -31,22 +39,33 @@ bool SubmitAllReduce(CollComm& comm, const AllReduceParams& params){
 
 
 bool TryUnfoldNext(CollComm& comm) {
-    const std::size_t index = comm.expand - comm.head;
-    if (index >= comm.opQueue.size()) {
+    if(!comm.ready || comm.opQueue.empty() || comm.expand >= comm.tail){
         return false;
     }
-    // 算子展开
-    std::cout << "展开 " << comm.opQueue[index].name << '\n';
+
+    const std::size_t slot = comm.expand % comm.opQueue.size();
+    std::cout << "展开 " << comm.opQueue[slot].name << '\n';
     ++comm.expand;
     return true;
+}
+
+void TryReclaim(CollComm& comm){
+    while(comm.reclaimHead < comm.head){
+        auto& slot = comm.opQueue[comm.reclaimHead % comm.opQueue.size()];
+        if(slot.retainCount > 0){
+            break;
+        }
+        slot = OpRecord{}; // 擦除残留脏对象
+        ++comm.reclaimHead;
+    }
 }
 
 bool TryConfirmNext(CollComm& comm){ // 收到完成通知后，回收已展开的算子记录
     if(!comm.ready || comm.head == comm.expand) 
         return false;
     else{
-        comm.opQueue.pop_front();
         comm.head++;
+        TryReclaim(comm);
         return true;
     }
 }
@@ -103,8 +122,8 @@ ProgressResult TryRunNextAllReduce(CollComm& rank0, CollComm& rank1, FaultPoint&
     }
 
             
-    if (rank0.opQueue.empty() || rank1.opQueue.empty()){
-        return ProgressResult::WAITING; // 是空的就等一下
+    if (rank0.head == rank0.tail || rank1.head == rank1.tail) {
+    return ProgressResult::WAITING;
     }
     
     // 两边都提交了记录，并且当前处理的是同一轮
@@ -112,8 +131,8 @@ ProgressResult TryRunNextAllReduce(CollComm& rank0, CollComm& rank1, FaultPoint&
         return ProgressResult::ERROR;
     }
 
-    auto& op0 = rank0.opQueue.front();
-    auto& op1 = rank1.opQueue.front();
+    auto& op0 = rank0.opQueue[rank0.head % rank0.opQueue.size()];
+    auto& op1 = rank1.opQueue[rank1.head % rank1.opQueue.size()];
 
     if (!op0.allReduceParams || !op1.allReduceParams ||
     op0.type != OpType::ALLREDUCE ||
