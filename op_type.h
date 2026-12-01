@@ -21,6 +21,11 @@ enum class ProgressResult {
     IN_PROGRESS
 };
 
+enum class DataType {
+    INT32, 
+    FP32
+};
+
 enum class AllReducePhase {
     REDUCE_SCATTER,
     ALL_GATHER
