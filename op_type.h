@@ -32,10 +32,15 @@ enum class AllReducePhase {
 };
 
 struct AllReduceParams {
-    const int* input = nullptr;
-    int* output = nullptr;
+    const void* input = nullptr;
+    void* output = nullptr;
     std::size_t count = 0; // 参与 AllReduce 的元素个数
     ReduceOp reduceOp = ReduceOp::SUM;
+    DataType dataType = DataType::INT32;
+
+    AllReduceParams() = default;
+    AllReduceParams(const int* in, int* out, std::size_t n,ReduceOp op = ReduceOp::SUM):
+    input(in), output(out), count(n), reduceOp(op), dataType(DataType::INT32) {}
 };
 
 enum class MicroTaskType {
