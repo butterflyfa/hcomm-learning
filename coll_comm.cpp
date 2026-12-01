@@ -45,6 +45,7 @@ bool TryConfirmNext(CollComm& comm) {
     return true;
 }
 
+template <typename T>
 bool ExecuteReduceScatterSum(const AllReduceParams& rank0, const AllReduceParams& rank1) {
     if (rank0.count != rank1.count ||
         rank0.reduceOp != ReduceOp::SUM ||
@@ -57,11 +58,16 @@ bool ExecuteReduceScatterSum(const AllReduceParams& rank0, const AllReduceParams
         return false;
     }
 
+    const T* in0 = static_cast<const T*>(rank0.input);
+    const T* in1 = static_cast<const T*>(rank1.input);
+    T* out0 = static_cast<T*>(rank0.output);
+    T* out1 = static_cast<T*>(rank1.output);
+
     const std::size_t half = rank0.count / 2;
     for (std::size_t i = 0; i < half; ++i) {
-        rank0.output[i] = rank0.input[i] + rank1.input[i];
-        rank1.output[i] = rank0.input[half + i] + rank1.input[half + i];
-    }
+        out0[i] = in0[i] + in1[i];
+        out1[i] = in0[i + half] + in1[i + half];
+      }
     return true;
 }
 
@@ -75,17 +81,38 @@ bool RunReduceScatterPhase(OpRecord& op0, OpRecord& op1) {
 
     auto scatter0 = *op0.allReduceParams;
     auto scatter1 = *op1.allReduceParams;
-    if (scatter0.count != scatter1.count || scatter0.count % 2 != 0) {
+
+    if (scatter0.count != scatter1.count ||
+    scatter0.dataType != scatter1.dataType ||
+    scatter0.count % 2 != 0) {
         return false;
-    }
+}
 
     const std::size_t half = scatter0.count / 2;
-    op0.reducedPart.resize(half);
-    op1.reducedPart.resize(half);
-    scatter0.output = op0.reducedPart.data();
-    scatter1.output = op1.reducedPart.data();
 
-    if (!ExecuteReduceScatterSum(scatter0, scatter1)) {
+    if (scatter0.dataType == DataType::FP32) {
+        auto& part0 = op0.reducedPart.emplace<std::vector<float>>(half);
+        auto& part1 = op1.reducedPart.emplace<std::vector<float>>(half);
+
+        scatter0.output = part0.data();
+        scatter1.output = part1.data();
+
+        if (!ExecuteReduceScatterSum<float>(scatter0, scatter1)) {
+            return false;
+    }
+}
+    else if(scatter0.dataType == DataType::INT32){
+        auto& part0 = op0.reducedPart.emplace<std::vector<int>>(half);
+        auto& part1 = op1.reducedPart.emplace<std::vector<int>>(half);
+
+        scatter0.output = part0.data();
+        scatter1.output = part1.data();
+    
+        if (!ExecuteReduceScatterSum<int>(scatter0, scatter1)) {
+            return false;
+    }
+}
+    else{
         return false;
     }
 
@@ -94,7 +121,8 @@ bool RunReduceScatterPhase(OpRecord& op0, OpRecord& op1) {
     return true;
 }
 
-bool ExecuteAllGather(const int* part0, const int* part1, std::size_t partCount, int* output0, int* output1) {
+template <typename T>
+bool ExecuteAllGather(const T* part0, const T* part1, std::size_t partCount, T* output0, T* output1) {
     if (partCount > 0 && (!part0 || !part1 || !output0 || !output1)) {
         return false;
     }
@@ -118,17 +146,35 @@ bool RunAllGatherPhase(const OpRecord& op0, const OpRecord& op1) {
 
     const auto& params0 = *op0.allReduceParams;
     const auto& params1 = *op1.allReduceParams;
-    if (params0.count != params1.count || params0.count % 2 != 0) {
+    if (params0.count != params1.count || params0.count % 2 != 0 ||
+    params0.dataType != params1.dataType) {
         return false;
     }
 
     const std::size_t half = params0.count / 2;
-    if (op0.reducedPart.size() != half || op1.reducedPart.size() != half) {
-        return false;
+
+    if(params0.dataType == DataType::FP32){
+        const auto* part0 = std::get_if<std::vector<float>>(&op0.reducedPart);
+        const auto* part1 = std::get_if<std::vector<float>>(&op1.reducedPart);
+
+        if (!part0 || !part1 || part0->size() != half || part1->size() != half) {
+            return false;
+        }
+
+        return ExecuteAllGather(part0->data(), part1->data(), half, static_cast<float*>(params0.output), static_cast<float*>(params1.output));
     }
 
-    return ExecuteAllGather(
-        op0.reducedPart.data(), op1.reducedPart.data(), half, params0.output, params1.output);
+    if(params0.dataType == DataType::INT32){
+        const auto* part0 = std::get_if<std::vector<int>>(&op0.reducedPart);
+        const auto* part1 = std::get_if<std::vector<int>>(&op1.reducedPart);
+
+        if (!part0 || !part1 || part0->size() != half || part1->size() != half) {
+            return false;
+        }
+
+        return ExecuteAllGather(part0->data(), part1->data(), half, static_cast<int*>(params0.output), static_cast<int*>(params1.output));
+    }
+    return false;
 }
 
 } // namespace
