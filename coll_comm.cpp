@@ -162,6 +162,66 @@ bool RunAllGatherPhaseN(const std::vector<OpRecord*>& ops) {
     return false;
 }
 
+constexpr std::size_t ONESHOT_MAX_BYTES = 16 * 1024; // 对标 HCCL 的 16KB 小包阈值
+
+std::size_t ElementSize(DataType dt) {
+    return (dt == DataType::FP32 || dt == DataType::INT32) ? 4 : 0;
+}
+// 选择器
+AllReduceAlgo SelectAllReduceAlgo(const AllReduceParams& params) {
+    if (params.algo != AllReduceAlgo::AUTO) {
+        return params.algo;
+    }
+    const std::size_t dataBytes = params.count * ElementSize(params.dataType);
+    return (dataBytes <= ONESHOT_MAX_BYTES) ? AllReduceAlgo::ONESHOT : AllReduceAlgo::RING;
+}
+
+template <typename T>
+bool ExecuteDirectAllReduceN(const std::vector<OpRecord*>& ops) {
+    const std::size_t nRanks = ops.size();
+    const std::size_t count = ops[0]->allReduceParams->count;
+
+    
+    for (std::size_t i = 0; i < count; ++i) {
+        T sum = T{0};
+        for (std::size_t src = 0; src < nRanks; ++src) {
+            const T* srcIn = static_cast<const T*>(ops[src]->allReduceParams->input);
+            sum += srcIn[i];
+        }
+        for (std::size_t dst = 0; dst < nRanks; ++dst) {
+            T* dstOut = static_cast<T*>(ops[dst]->allReduceParams->output);
+            dstOut[i] = sum;
+        }
+    }
+    return true;
+}
+
+bool RunDirectAllReduceN(const std::vector<OpRecord*>& ops) {
+    if (ops.size() < 2 || !ops[0]->allReduceParams) {
+        return false;
+    }
+    const auto& p0 = *ops[0]->allReduceParams;
+    for (const OpRecord* op : ops) {
+        if (!op || !op->allReduceParams || op->type != OpType::ALLREDUCE) {
+            return false;
+        }
+        const auto& p = *op->allReduceParams;
+        if (p.count != p0.count || p.dataType != p0.dataType || p.reduceOp != ReduceOp::SUM) {
+            return false;
+        }
+        if (p.count > 0 && (!p.input || !p.output)) {
+            return false;
+        }
+    }
+    if (p0.dataType == DataType::FP32) {
+        return ExecuteDirectAllReduceN<float>(ops);
+    }
+    if (p0.dataType == DataType::INT32) {
+        return ExecuteDirectAllReduceN<int>(ops);
+    }
+    return false;
+}
+
 } // namespace
 
 bool InitComm(const CommConfig& config, CollComm& comm) {
@@ -223,10 +283,18 @@ bool TryUnfoldNext(CollComm& comm) {
         return false;
     }
 
+    const AllReduceAlgo al = SelectAllReduceAlgo(params);
     op.phase = AllReducePhase::REDUCE_SCATTER;
+    if (al == AllReduceAlgo::ONESHOT){
+    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::DIRECT_ALLREDUCE});
+    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+    }
+    else if (al == AllReduceAlgo::RING)
+    {
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::REDUCE_SCATTER});
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::ALL_GATHER});
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+    }
 
     ++comm.expand;
     return true;
@@ -265,6 +333,21 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
     }
 
     std::vector<OpRecord*> ops(nRanks, nullptr);
+    
+    if (t0.type == MicroTaskType::DIRECT_ALLREDUCE) {
+    if (failOnAllGather) {
+        failOnAllGather = false;
+        return ProgressResult::RETRYABLE_ERROR;
+    }
+    if (!RunDirectAllReduceN(ops)) {
+        return ProgressResult::ERROR;
+    }
+    for (CollComm* c : ranks) {
+        c->taskStream.pop_front();
+    }
+    return ProgressResult::IN_PROGRESS;
+}
+
     for (std::size_t r = 0; r < nRanks; ++r) {
         ops[r] = &ranks[r]->opQueue[t0.opSeq % ranks[r]->opQueue.size()];
     }

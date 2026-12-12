@@ -31,12 +31,19 @@ enum class AllReducePhase {
     ALL_GATHER
 };
 
+enum class AllReduceAlgo{
+    AUTO,    // 由选择器按字节数自动决定（默认）
+    ONESHOT, // 强制低延迟一步归约（适合 Decode 小包）
+    RING     // 强制两阶段分段归约（适合 Prefill 大包）
+};
+
 struct AllReduceParams {
     const void* input = nullptr;
     void* output = nullptr;
     std::size_t count = 0; // 参与 AllReduce 的元素个数
     ReduceOp reduceOp = ReduceOp::SUM;
     DataType dataType = DataType::INT32;
+    AllReduceAlgo algo;
 
     AllReduceParams() = default;
     AllReduceParams(const int* in, int* out, std::size_t n,ReduceOp op = ReduceOp::SUM):
@@ -50,7 +57,8 @@ struct AllReduceParams {
 enum class MicroTaskType {
     REDUCE_SCATTER,
     ALL_GATHER,
-    COMPLETE_MARKER // 完成打卡指令：执行到此处才推进 head
+    COMPLETE_MARKER, // 完成打卡指令：执行到此处才推进head
+    DIRECT_ALLREDUCE,
 };
 
 struct MicroTask {
