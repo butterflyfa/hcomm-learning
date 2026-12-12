@@ -333,6 +333,9 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
     }
 
     std::vector<OpRecord*> ops(nRanks, nullptr);
+    for (std::size_t r = 0; r < nRanks; ++r) {
+    ops[r] = &ranks[r]->opQueue[t0.opSeq % ranks[r]->opQueue.size()];
+    }
     
     if (t0.type == MicroTaskType::DIRECT_ALLREDUCE) {
     if (failOnAllGather) {
@@ -348,9 +351,7 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
     return ProgressResult::IN_PROGRESS;
 }
 
-    for (std::size_t r = 0; r < nRanks; ++r) {
-        ops[r] = &ranks[r]->opQueue[t0.opSeq % ranks[r]->opQueue.size()];
-    }
+
 
     if (t0.type == MicroTaskType::REDUCE_SCATTER) {
         if (!RunReduceScatterPhaseN(ops)) {
