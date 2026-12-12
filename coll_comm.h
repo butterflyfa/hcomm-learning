@@ -1,5 +1,6 @@
 #pragma once
 
+#include <variant>
 #include <cstddef>
 #include <deque>
 #include <optional>
@@ -15,9 +16,9 @@ public:
 
     std::string name;
     OpType type = OpType::ALLREDUCE;
-    std::optional<AllReduceParams> allReduceParams;
+    std::optional<AllReduceParams> allReduceParams; // 做Allreduce的参数,不存数据
     AllReducePhase phase = AllReducePhase::REDUCE_SCATTER;
-    std::vector<int> reducedPart; // ReduceScatter 阶段暂存的归约结果
+    std::variant<std::vector<int>, std::vector<float>> reducedPart; // ReduceScatter 阶段暂存的归约结果
     std::size_t retainCount = 0;  // 保留引用计数：>0 时禁止槽位被回收覆盖
 };
 
@@ -52,3 +53,5 @@ bool SubmitAllReduce(CollComm& comm, const AllReduceParams& params);
 bool TryUnfoldNext(CollComm& comm);
 ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1, bool& failOnAllGather);
 bool RecoverFromFault(CollComm& rank0, CollComm& rank1);
+ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnAllGather);
+bool RecoverFromFault(const std::vector<CollComm*>& ranks);

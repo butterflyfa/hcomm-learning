@@ -46,133 +46,118 @@ bool TryConfirmNext(CollComm& comm) {
 }
 
 template <typename T>
-bool ExecuteReduceScatterSum(const AllReduceParams& rank0, const AllReduceParams& rank1) {
-    if (rank0.count != rank1.count ||
-        rank0.reduceOp != ReduceOp::SUM ||
-        rank1.reduceOp != ReduceOp::SUM ||
-        rank0.count % 2 != 0) {
-        return false;
-    }
-    if (rank0.count > 0 &&
-        (!rank0.input || !rank1.input || !rank0.output || !rank1.output)) {
-        return false;
-    }
+bool ExecuteReduceScatterSumN(const std::vector<OpRecord*>& ops) {
+    const std::size_t nRanks = ops.size();
+    const std::size_t count = ops[0]->allReduceParams->count;
+    const std::size_t base = count / nRanks;
 
-    const T* in0 = static_cast<const T*>(rank0.input);
-    const T* in1 = static_cast<const T*>(rank1.input);
-    T* out0 = static_cast<T*>(rank0.output);
-    T* out1 = static_cast<T*>(rank1.output);
+    for (std::size_t r = 0; r < nRanks; ++r) {
+        const std::size_t offset = r * base;
+        const std::size_t len = (r + 1 == nRanks) ? (count - offset) : base;
+        auto& part = ops[r]->reducedPart.emplace<std::vector<T>>(len, T{0});
 
-    const std::size_t half = rank0.count / 2;
-    for (std::size_t i = 0; i < half; ++i) {
-        out0[i] = in0[i] + in1[i];
-        out1[i] = in0[i + half] + in1[i + half];
-      }
+        for (std::size_t src = 0; src < nRanks; ++src) {
+            const T* srcIn = static_cast<const T*>(ops[src]->allReduceParams->input);
+            for (std::size_t i = 0; i < len; ++i) {
+                part[i] += srcIn[offset + i];
+            }
+        }
+    }
     return true;
 }
 
-bool RunReduceScatterPhase(OpRecord& op0, OpRecord& op1) {
-    if (!op0.allReduceParams || !op1.allReduceParams ||
-        op0.type != OpType::ALLREDUCE || op1.type != OpType::ALLREDUCE ||
-        op0.phase != AllReducePhase::REDUCE_SCATTER ||
-        op1.phase != AllReducePhase::REDUCE_SCATTER) {
+bool RunReduceScatterPhaseN(const std::vector<OpRecord*>& ops) {
+    if (ops.size() < 2 || !ops[0]->allReduceParams) {
         return false;
     }
 
-    auto scatter0 = *op0.allReduceParams;
-    auto scatter1 = *op1.allReduceParams;
+    const auto& p0 = *ops[0]->allReduceParams;
 
-    if (scatter0.count != scatter1.count ||
-    scatter0.dataType != scatter1.dataType ||
-    scatter0.count % 2 != 0) {
-        return false;
-}
-
-    const std::size_t half = scatter0.count / 2;
-
-    if (scatter0.dataType == DataType::FP32) {
-        auto& part0 = op0.reducedPart.emplace<std::vector<float>>(half);
-        auto& part1 = op1.reducedPart.emplace<std::vector<float>>(half);
-
-        scatter0.output = part0.data();
-        scatter1.output = part1.data();
-
-        if (!ExecuteReduceScatterSum<float>(scatter0, scatter1)) {
+    for(const OpRecord* op : ops){
+        if(!op || !op->allReduceParams || op->type != OpType::ALLREDUCE ||
+        op->phase != AllReducePhase::REDUCE_SCATTER){
             return false;
-    }
-}
-    else if(scatter0.dataType == DataType::INT32){
-        auto& part0 = op0.reducedPart.emplace<std::vector<int>>(half);
-        auto& part1 = op1.reducedPart.emplace<std::vector<int>>(half);
-
-        scatter0.output = part0.data();
-        scatter1.output = part1.data();
-    
-        if (!ExecuteReduceScatterSum<int>(scatter0, scatter1)) {
+        }
+        const auto& p = *op->allReduceParams;
+        if (p.count != p0.count || p.dataType != p0.dataType || p.reduceOp != ReduceOp::SUM){
             return false;
+        }
+        if (p.count > 0 && (!p.input || !p.output)) {
+            return false;
+        }
     }
-}
-    else{
+
+    bool ok = false;
+    if (p0.dataType == DataType::FP32) {
+        ok = ExecuteReduceScatterSumN<float>(ops);
+    } else if (p0.dataType == DataType::INT32) {
+        ok = ExecuteReduceScatterSumN<int>(ops);
+    }
+
+    if (!ok) {
         return false;
     }
-
-    op0.phase = AllReducePhase::ALL_GATHER;
-    op1.phase = AllReducePhase::ALL_GATHER;
+    for (OpRecord* op : ops) {
+        op->phase = AllReducePhase::ALL_GATHER;
+    }
     return true;
 }
 
 template <typename T>
-bool ExecuteAllGather(const T* part0, const T* part1, std::size_t partCount, T* output0, T* output1) {
-    if (partCount > 0 && (!part0 || !part1 || !output0 || !output1)) {
-        return false;
+bool ExecuteAllGatherN(const std::vector<OpRecord*>& ops) {
+    const std::size_t nRanks = ops.size();
+    const std::size_t count = ops[0]->allReduceParams->count;
+    const std::size_t base = count / nRanks;
+
+    // 检查每张卡上的数据个数和类型
+    for (std::size_t src = 0; src < nRanks; ++src) {
+        const std::size_t offset = src * base;
+        const std::size_t len = (src + 1 == nRanks) ? (count - offset) : base;
+        const auto* part = std::get_if<std::vector<T>>(&ops[src]->reducedPart);
+        if (!part || part->size() != len) {
+            return false;
+        }
     }
 
-    for (std::size_t i = 0; i < partCount; ++i) {
-        output0[i] = part0[i];
-        output1[i] = part0[i];
-        output0[partCount + i] = part1[i];
-        output1[partCount + i] = part1[i];
+    for(std::size_t src = 0;src < nRanks;++src){
+        const std::size_t offset = src * base;
+        const std::size_t len = (src + 1 == nRanks) ? (count - offset) : base;
+        const auto& part = std::get<std::vector<T>>(ops[src]->reducedPart);
+
+        for(std::size_t dst = 0;dst < nRanks; ++dst){
+            T* dstOut = static_cast<T*>(ops[dst]->allReduceParams->output);
+            for (std::size_t i =0;i<len;i++){
+                dstOut[offset+i] = part[i];
+            }
+        }
     }
     return true;
 }
 
-bool RunAllGatherPhase(const OpRecord& op0, const OpRecord& op1) {
-    if (!op0.allReduceParams || !op1.allReduceParams ||
-        op0.type != OpType::ALLREDUCE || op1.type != OpType::ALLREDUCE ||
-        op0.phase != AllReducePhase::ALL_GATHER ||
-        op1.phase != AllReducePhase::ALL_GATHER) {
+bool RunAllGatherPhaseN(const std::vector<OpRecord*>& ops) {
+    if (ops.size() < 2 || !ops[0]->allReduceParams) {
         return false;
     }
 
-    const auto& params0 = *op0.allReduceParams;
-    const auto& params1 = *op1.allReduceParams;
-    if (params0.count != params1.count || params0.count % 2 != 0 ||
-    params0.dataType != params1.dataType) {
-        return false;
-    }
+    const auto& p0 = *ops[0]->allReduceParams;
 
-    const std::size_t half = params0.count / 2;
-
-    if(params0.dataType == DataType::FP32){
-        const auto* part0 = std::get_if<std::vector<float>>(&op0.reducedPart);
-        const auto* part1 = std::get_if<std::vector<float>>(&op1.reducedPart);
-
-        if (!part0 || !part1 || part0->size() != half || part1->size() != half) {
+    for (const OpRecord* op : ops) {
+        if (!op || !op->allReduceParams || op->type != OpType::ALLREDUCE ||
+            op->phase != AllReducePhase::ALL_GATHER) {
             return false;
         }
-
-        return ExecuteAllGather(part0->data(), part1->data(), half, static_cast<float*>(params0.output), static_cast<float*>(params1.output));
-    }
-
-    if(params0.dataType == DataType::INT32){
-        const auto* part0 = std::get_if<std::vector<int>>(&op0.reducedPart);
-        const auto* part1 = std::get_if<std::vector<int>>(&op1.reducedPart);
-
-        if (!part0 || !part1 || part0->size() != half || part1->size() != half) {
+        const auto& p = *op->allReduceParams;
+        if (p.count != p0.count || p.dataType != p0.dataType ||
+            (p.count > 0 && !p.output)) {
             return false;
         }
+    }
 
-        return ExecuteAllGather(part0->data(), part1->data(), half, static_cast<int*>(params0.output), static_cast<int*>(params1.output));
+    if (p0.dataType == DataType::FP32) {
+        return ExecuteAllGatherN<float>(ops);
+    }
+    if (p0.dataType == DataType::INT32) {
+        return ExecuteAllGatherN<int>(ops);
     }
     return false;
 }
@@ -231,7 +216,7 @@ bool TryUnfoldNext(CollComm& comm) {
     }
 
     const auto& params = *op.allReduceParams;
-    if (params.reduceOp != ReduceOp::SUM || params.count % 2 != 0) {
+    if (params.reduceOp != ReduceOp::SUM) {
         return false;
     }
     if (params.count > 0 && (!params.input || !params.output)) {
@@ -247,35 +232,50 @@ bool TryUnfoldNext(CollComm& comm) {
     return true;
 }
 
-ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1, bool& failOnAllGather) {
-    if (!rank0.ready || !rank1.ready ||
-        rank0.opQueue.empty() || rank1.opQueue.empty() ||
-        rank0.config.group != rank1.config.group ||
-        rank0.config.rankSize != 2 || rank1.config.rankSize != 2 ||
-        rank0.config.myRank != 0 || rank1.config.myRank != 1) {
+ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnAllGather) {
+    const std::size_t nRanks = ranks.size();
+    if(nRanks < 2 || !ranks[0] || !ranks[0]->ready || ranks[0]->opQueue.empty()){
         return ProgressResult::ERROR;
     }
 
-    if (rank0.taskStream.empty() || rank1.taskStream.empty()) {
-        return ProgressResult::WAITING;
-    }
-
-    const MicroTask t0 = rank0.taskStream.front();
-    const MicroTask t1 = rank1.taskStream.front();
-    if (t0.opSeq != t1.opSeq || t0.type != t1.type ||
-        t0.opSeq != rank0.head || t1.opSeq != rank1.head) {
-        return ProgressResult::ERROR;
-    }
-
-    auto& op0 = rank0.opQueue[t0.opSeq % rank0.opQueue.size()];
-    auto& op1 = rank1.opQueue[t1.opSeq % rank1.opQueue.size()];
-
-    if (t0.type == MicroTaskType::REDUCE_SCATTER) {
-        if (!RunReduceScatterPhase(op0, op1)) {
+    // 核对所有卡是否都存在一个通信域中
+    const std::string& group = ranks[0]->config.group;
+    for (std::size_t r = 0 ;r < nRanks; r++){
+        const CollComm* c = ranks[r];
+        if (!c || !c->ready || c->opQueue.empty() ||
+            c->config.group != group ||
+            c->config.rankSize != static_cast<int>(nRanks) ||
+            c->config.myRank != static_cast<int>(r)) {
             return ProgressResult::ERROR;
         }
-        rank0.taskStream.pop_front();
-        rank1.taskStream.pop_front();
+    }
+    // 如果还有卡内是空的 就等一等
+    for (const CollComm* c : ranks) {
+        if (c->taskStream.empty()) {
+            return ProgressResult::WAITING;
+        }
+    }
+
+    const MicroTask t0 = ranks[0]->taskStream.front();
+    for (const CollComm* c : ranks) {
+        const MicroTask tr = c->taskStream.front();
+        if (tr.opSeq != t0.opSeq || tr.type != t0.type || c->head != t0.opSeq) {
+            return ProgressResult::ERROR;
+        }
+    }
+
+    std::vector<OpRecord*> ops(nRanks, nullptr);
+    for (std::size_t r = 0; r < nRanks; ++r) {
+        ops[r] = &ranks[r]->opQueue[t0.opSeq % ranks[r]->opQueue.size()];
+    }
+
+    if (t0.type == MicroTaskType::REDUCE_SCATTER) {
+        if (!RunReduceScatterPhaseN(ops)) {
+            return ProgressResult::ERROR;
+        }
+        for (CollComm* c : ranks) {
+            c->taskStream.pop_front();
+        }
         return ProgressResult::IN_PROGRESS;
     }
 
@@ -284,42 +284,51 @@ ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1, bool& failOnAllG
             failOnAllGather = false;
             return ProgressResult::RETRYABLE_ERROR;
         }
-        if (!RunAllGatherPhase(op0, op1)) {
+        if (!RunAllGatherPhaseN(ops)) {
             return ProgressResult::ERROR;
         }
-        rank0.taskStream.pop_front();
-        rank1.taskStream.pop_front();
+        for (CollComm* c : ranks) {
+            c->taskStream.pop_front();
+        }
         return ProgressResult::IN_PROGRESS;
     }
 
     if (t0.type == MicroTaskType::COMPLETE_MARKER) {
-        rank0.taskStream.pop_front();
-        rank1.taskStream.pop_front();
-        const bool ok0 = TryConfirmNext(rank0);
-        const bool ok1 = TryConfirmNext(rank1);
-        return (ok0 && ok1) ? ProgressResult::COMPLETED : ProgressResult::ERROR;
+        bool allOk = true;
+        for (CollComm* c : ranks) {
+            c->taskStream.pop_front();
+            allOk = TryConfirmNext(*c) && allOk;
+        }
+        return allOk ? ProgressResult::COMPLETED : ProgressResult::ERROR;
     }
 
     return ProgressResult::ERROR;
 }
 
-bool RecoverFromFault(CollComm& rank0, CollComm& rank1) {
-    if (!rank0.ready || !rank1.ready || rank0.head != rank1.head) {
+bool RecoverFromFault(const std::vector<CollComm*>& ranks) {
+    if (ranks.size() < 2 || !ranks[0] || !ranks[0]->ready) {
         return false;
     }
 
-    rank0.stopLaunch = true;
-    rank1.stopLaunch = true;
-
-    rank0.taskStream.clear();
-    rank1.taskStream.clear();
-
-    rank0.expand = rank0.head;
-    rank1.expand = rank1.head;
-    ++rank0.retryCount;
-    ++rank1.retryCount;
-
-    rank0.stopLaunch = false;
-    rank1.stopLaunch = false;
+    const std::size_t baseHead = ranks[0]->head;
+    for (const CollComm* c : ranks) {
+        if (!c || !c->ready || c->head != baseHead) {
+            return false;
+        }
+    }
+    for (CollComm* c : ranks) {
+        c->stopLaunch = true;
+        c->taskStream.clear();
+        c->expand = c->head;
+        ++c->retryCount;
+        c->stopLaunch = false;
+    }
     return true;
+}
+
+ProgressResult StepTaskStream(CollComm& rank0, CollComm& rank1, bool& failOnAllGather) {
+    return StepTaskStream(std::vector<CollComm*>{&rank0, &rank1}, failOnAllGather);
+}
+bool RecoverFromFault(CollComm& rank0, CollComm& rank1) {
+    return RecoverFromFault(std::vector<CollComm*>{&rank0, &rank1});
 }

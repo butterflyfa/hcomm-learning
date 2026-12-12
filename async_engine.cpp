@@ -17,7 +17,7 @@ bool UnfoldWindowPair(CollComm& rank0, CollComm& rank1) {
 }
 
 void WorkerLoop(AsyncEngine* eng){
-    std::unique_lock<std::mutex> lock(eng->mtx);
+    std::unique_lock<std::mutex> lock(eng->mtx); // 若主线程还拿着锁 则等待
     while(true){
         while (!eng->stopRequested && !eng->fatalError &&
                eng->rank0->head == eng->rank0->tail &&

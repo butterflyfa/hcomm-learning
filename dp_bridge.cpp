@@ -1,6 +1,6 @@
 #include "async_engine.h"
 
-extern "C" __declspec(dllexport)
+extern "C" __declspec(dllexport) // 给dll文件提供一个名为AllReduceFP32的入口
 int AllReduceFP32(const float* grad0, const float* grad1,  float* out0, float* out1, std::size_t count) {
         
     try {

@@ -41,6 +41,10 @@ struct AllReduceParams {
     AllReduceParams() = default;
     AllReduceParams(const int* in, int* out, std::size_t n,ReduceOp op = ReduceOp::SUM):
     input(in), output(out), count(n), reduceOp(op), dataType(DataType::INT32) {}
+
+    AllReduceParams(const float* in, float* out, std::size_t n,ReduceOp op = ReduceOp::SUM):
+    input(in), output(out), count(n), reduceOp(op), dataType(DataType::FP32) {}
+
 };
 
 enum class MicroTaskType {
