@@ -3,15 +3,34 @@
 
 namespace {
 
-bool UnfoldWindowPair(CollComm& rank0, CollComm& rank1) {
-    while (true) {
-        const bool u0 = TryUnfoldNext(rank0);
-        const bool u1 = TryUnfoldNext(rank1);
-        if (u0 != u1) {
-            return false; // 两卡展开结果不一致属于状态异常
+bool AllIdle(const std::vector<CollComm*>& ranks) {
+    for (const CollComm* c : ranks) {
+        if (c->head < c->tail) {
+            return false;
         }
-        if (!u0) {
-            return true;  // 正常达到窗口上限或无待展开算子
+    }
+    return true;
+}
+
+bool AllHaveSpace(const std::vector<CollComm*>& ranks) {
+    for (const CollComm* c : ranks) {
+        if ((c->tail - c->reclaimHead) >= c->opQueue.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool UnfoldWindowAll(const std::vector<CollComm*>& ranks) {
+    while (true) {
+        const bool first = TryUnfoldNext(*ranks[0]);
+        for (std::size_t r = 1; r < ranks.size(); ++r) {
+            if (TryUnfoldNext(*ranks[r]) != first) {
+                return false; // 各卡展开进度不一致，属异常状态
+            }
+        }
+        if (!first) {
+            return true; // 全部达到窗口上限或暂无待展开算子
         }
     }
 }
@@ -19,37 +38,28 @@ bool UnfoldWindowPair(CollComm& rank0, CollComm& rank1) {
 void WorkerLoop(AsyncEngine* eng){
     std::unique_lock<std::mutex> lock(eng->mtx); // 若主线程还拿着锁 则等待
     while(true){
-        while (!eng->stopRequested && !eng->fatalError &&
-               eng->rank0->head == eng->rank0->tail &&
-               eng->rank1->head == eng->rank1->tail) {
+        while (!eng->stopRequested && !eng->fatalError && AllIdle(eng->ranks)) {
             eng->cv.wait(lock);
-    }
+        }
 
-        if(eng->fatalError){
+        if (eng->fatalError || (eng->stopRequested && AllIdle(eng->ranks))) {
             break;
         }
 
-        if (eng->stopRequested &&
-            eng->rank0->head == eng->rank0->tail &&
-            eng->rank1->head == eng->rank1->tail) {
-            break;
-        }
-
-        if (!UnfoldWindowPair(*eng->rank0, *eng->rank1)) {
+        if (!UnfoldWindowAll(eng->ranks)) {
             eng->fatalError = true;
             eng->cv.notify_all();
             break;
         }
 
-        const auto result = StepTaskStream(
-            *eng->rank0, *eng->rank1, eng->injectFaultOnce
-        );
+        const auto result = StepTaskStream(eng->ranks, eng->injectFaultOnce);
 
         if (result == ProgressResult::RETRYABLE_ERROR &&
-            eng->rank0->retryCount < eng->maxRetries &&
-            RecoverFromFault(*eng->rank0, *eng->rank1)) {
-            continue; // 回到循环顶部，从 head 重新展开
+            eng->ranks[0]->retryCount < eng->maxRetries &&
+            RecoverFromFault(eng->ranks)) {
+            continue;
         }
+
 
         if (result == ProgressResult::ERROR ||
             result == ProgressResult::WAITING ||
@@ -69,28 +79,25 @@ void WorkerLoop(AsyncEngine* eng){
 
 } // namespace
 
-bool StartAsyncEngine(AsyncEngine& eng, CollComm& rank0,  CollComm& rank1,  std::size_t maxRetries){
+bool StartAsyncEngine(AsyncEngine& eng, const std::vector<CollComm*>& ranks,  std::size_t maxRetries){
     std::lock_guard<std::mutex> lock(eng.mtx); // 拿锁
 
-    if (eng.running || eng.worker.joinable()){
+    if (eng.running || eng.worker.joinable() || ranks.size() < 2 || !ranks[0]) {
         return false;
     }
 
-    if (!rank0.ready || !rank1.ready ||
-        !rank0.config.asyncSubmitEnabled ||
-        !rank1.config.asyncSubmitEnabled ||
-        rank0.opQueue.empty() || rank1.opQueue.empty()) {
-        return false;
-    } // 查看两个通信域是否初始化完成，并开启异步提交
+    const std::string& group = ranks[0]->config.group;
+    for (std::size_t r = 0; r < ranks.size(); ++r) {
+        const CollComm* c = ranks[r];
+        if (!c || !c->ready || !c->config.asyncSubmitEnabled || c->opQueue.empty() ||
+            c->config.group != group ||
+            c->config.rankSize != static_cast<int>(ranks.size()) ||
+            c->config.myRank != static_cast<int>(r)) {
+            return false;
+        }
+    }
 
-    if (rank0.config.group != rank1.config.group ||
-        rank0.config.rankSize != 2 || rank1.config.rankSize != 2 ||
-        rank0.config.myRank != 0 || rank1.config.myRank != 1) {
-        return false;
-    } // 当前需要让rank0和rank1执行
-
-    eng.rank0 = &rank0;
-    eng.rank1 = &rank1;
+    eng.ranks = ranks;
     eng.maxRetries = maxRetries;
     eng.stopRequested = false;
     eng.fatalError = false;
@@ -105,73 +112,65 @@ bool StartAsyncEngine(AsyncEngine& eng, CollComm& rank0,  CollComm& rank1,  std:
     return true;
 }
 
-bool RunCommEngine(CollComm& rank0, CollComm& rank1, bool& failOnce, std::size_t maxRetries) {
-    if (!UnfoldWindowPair(rank0, rank1)) {
+bool RunCommEngine(const std::vector<CollComm*>& ranks, bool& failOnce, std::size_t maxRetries) {
+    if (!UnfoldWindowAll(ranks)) {
         return false;
     }
 
-    while (rank0.head < rank0.tail || rank1.head < rank1.tail) {
-        const ProgressResult res = StepTaskStream(rank0, rank1, failOnce);
-
+    while (!AllIdle(ranks)) {
+        const ProgressResult res = StepTaskStream(ranks, failOnce);
         if (res == ProgressResult::RETRYABLE_ERROR) {
-            if (rank0.retryCount >= maxRetries) {
+            if (ranks[0]->retryCount >= maxRetries) {
                 return false;
             }
-            if (!RecoverFromFault(rank0, rank1) || !UnfoldWindowPair(rank0, rank1)) {
+            if (!RecoverFromFault(ranks) || !UnfoldWindowAll(ranks)) {
                 return false;
             }
             continue;
         }
-
         if (res == ProgressResult::ERROR || res == ProgressResult::WAITING) {
             return false;
         }
-
-        if (!UnfoldWindowPair(rank0, rank1)) {
+        if (!UnfoldWindowAll(ranks)) {
             return false;
         }
     }
     return true;
 }
 
-bool AsyncSubmitAllReduce(AsyncEngine& eng, const AllReduceParams& p0, const AllReduceParams& p1) {
+bool AsyncSubmitAllReduce(AsyncEngine& eng, const std::vector<AllReduceParams>& paramsPerRank) {
     std::unique_lock<std::mutex> lock(eng.mtx);
-    if(!eng.running ||  eng.stopRequested || eng.fatalError){
+    if (!eng.running || eng.stopRequested || eng.fatalError ||
+        paramsPerRank.size() != eng.ranks.size()) {
         return false;
     }
 
-    eng.cv.wait(lock, [&](){
-        const bool space0 = (eng.rank0->tail - eng.rank0->reclaimHead) < eng.rank0->opQueue.size();
-        const bool space1 = (eng.rank1->tail - eng.rank1->reclaimHead) < eng.rank1->opQueue.size();
-        return eng.fatalError || eng.stopRequested || (space0 && space1);
-    });
-
-    if(eng.fatalError || eng.stopRequested){
+    while (!eng.fatalError && !eng.stopRequested && !AllHaveSpace(eng.ranks)) {
+        eng.cv.wait(lock);
+    }
+    if (eng.fatalError || eng.stopRequested) {
         return false;
     }
-
-    if (!SubmitAllReduce(*eng.rank0, p0) || !SubmitAllReduce(*eng.rank1, p1)) {
-        eng.fatalError = true;
-        eng.cv.notify_all();
-        return false;
+    for (std::size_t r = 0; r < eng.ranks.size(); ++r) {
+        if (!SubmitAllReduce(*eng.ranks[r], paramsPerRank[r])) {
+            eng.fatalError = true;
+            eng.cv.notify_all();
+            return false;
+        }
     }
-
-    lock.unlock();       // 先放锁再按门铃，避免后台线程刚醒来又撞上锁
-    eng.cv.notify_all(); // 叫醒后台线程干活！
+    lock.unlock();
+    eng.cv.notify_all();
     return true;
 }
 
-bool WaitAllCompleted(AsyncEngine& eng){
+bool WaitAllCompleted(AsyncEngine& eng) {
     std::unique_lock<std::mutex> lock(eng.mtx);
-    if(!eng.running && !eng.fatalError){
-        return eng.rank0 && eng.rank1 &&
-               eng.rank0->head == eng.rank0->tail &&
-               eng.rank1->head == eng.rank1->tail;
+    if (!eng.running && !eng.fatalError) {
+        return !eng.ranks.empty() && AllIdle(eng.ranks);
     }
-    eng.cv.wait(lock, [&](){
-        return eng.fatalError || (eng.rank0->head == eng.rank0->tail && eng.rank1->head == eng.rank1->tail);
-    });
-
+    while (!eng.fatalError && !AllIdle(eng.ranks)) {
+        eng.cv.wait(lock);
+    }
     return !eng.fatalError;
 }
 
@@ -190,4 +189,12 @@ void StopAsyncEngine(AsyncEngine& eng) {
 
 AsyncEngine::~AsyncEngine(){
     StopAsyncEngine(*this);
+}
+
+// 保留双卡便捷重载，兼容 dp_bridge.cpp 等旧代码
+bool StartAsyncEngine(AsyncEngine& eng, CollComm& rank0, CollComm& rank1, std::size_t maxRetries) {
+    return StartAsyncEngine(eng, std::vector<CollComm*>{&rank0, &rank1}, maxRetries);
+}
+bool AsyncSubmitAllReduce(AsyncEngine& eng, const AllReduceParams& p0, const AllReduceParams& p1) {
+    return AsyncSubmitAllReduce(eng, std::vector<AllReduceParams>{p0, p1});
 }
