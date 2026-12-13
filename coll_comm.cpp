@@ -294,6 +294,8 @@ bool TryUnfoldNext(CollComm& comm) {
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::REDUCE_SCATTER});
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::ALL_GATHER});
     comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+    }else{
+        return false;
     }
 
     ++comm.expand;
@@ -349,9 +351,7 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
         c->taskStream.pop_front();
     }
     return ProgressResult::IN_PROGRESS;
-}
-
-
+    }
 
     if (t0.type == MicroTaskType::REDUCE_SCATTER) {
         if (!RunReduceScatterPhaseN(ops)) {

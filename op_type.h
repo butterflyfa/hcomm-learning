@@ -43,7 +43,7 @@ struct AllReduceParams {
     std::size_t count = 0; // 参与 AllReduce 的元素个数
     ReduceOp reduceOp = ReduceOp::SUM;
     DataType dataType = DataType::INT32;
-    AllReduceAlgo algo;
+    AllReduceAlgo algo = AllReduceAlgo::AUTO;
 
     AllReduceParams() = default;
     AllReduceParams(const int* in, int* out, std::size_t n,ReduceOp op = ReduceOp::SUM):
