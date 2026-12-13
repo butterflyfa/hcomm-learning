@@ -1,4 +1,7 @@
 #include "coll_comm.h"
+#ifdef HCOMM_USE_CUDA
+#include "cuda/cuda_backend.h"
+#endif
 
 namespace {
 
@@ -283,19 +286,22 @@ bool TryUnfoldNext(CollComm& comm) {
         return false;
     }
 
-    const AllReduceAlgo al = SelectAllReduceAlgo(params);
     op.phase = AllReducePhase::REDUCE_SCATTER;
-    if (al == AllReduceAlgo::ONESHOT){
-    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::DIRECT_ALLREDUCE});
-    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
-    }
-    else if (al == AllReduceAlgo::RING)
-    {
-    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::REDUCE_SCATTER});
-    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::ALL_GATHER});
-    comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
-    }else{
-        return false;
+    if (comm.config.backend == BackendType::CUDA) {
+        comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::DIRECT_ALLREDUCE});
+        comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+    } else {
+        const AllReduceAlgo al = SelectAllReduceAlgo(params);
+        if (al == AllReduceAlgo::ONESHOT) {
+            comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::DIRECT_ALLREDUCE});
+            comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+        } else if (al == AllReduceAlgo::RING) {
+            comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::REDUCE_SCATTER});
+            comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::ALL_GATHER});
+            comm.taskStream.push_back(MicroTask{comm.expand, MicroTaskType::COMPLETE_MARKER});
+        } else {
+            return false;
+        }
     }
 
     ++comm.expand;
@@ -310,10 +316,12 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
 
     // 核对所有卡是否都存在一个通信域中
     const std::string& group = ranks[0]->config.group;
+    const BackendType backend = ranks[0]->config.backend;
     for (std::size_t r = 0 ;r < nRanks; r++){
         const CollComm* c = ranks[r];
         if (!c || !c->ready || c->opQueue.empty() ||
             c->config.group != group ||
+            c->config.backend != backend ||
             c->config.rankSize != static_cast<int>(nRanks) ||
             c->config.myRank != static_cast<int>(r)) {
             return ProgressResult::ERROR;
@@ -340,17 +348,40 @@ ProgressResult StepTaskStream(const std::vector<CollComm*>& ranks, bool& failOnA
     }
     
     if (t0.type == MicroTaskType::DIRECT_ALLREDUCE) {
-    if (failOnAllGather) {
-        failOnAllGather = false;
-        return ProgressResult::RETRYABLE_ERROR;
-    }
-    if (!RunDirectAllReduceN(ops)) {
-        return ProgressResult::ERROR;
-    }
-    for (CollComm* c : ranks) {
-        c->taskStream.pop_front();
-    }
-    return ProgressResult::IN_PROGRESS;
+        if (failOnAllGather) {
+            failOnAllGather = false;
+            return ProgressResult::RETRYABLE_ERROR;
+        }
+        if (backend == BackendType::CUDA) {
+#ifdef HCOMM_USE_CUDA
+            if (nRanks != 2 || !ops[0]->allReduceParams || !ops[1]->allReduceParams) {
+                return ProgressResult::ERROR;
+            }
+            const auto& p0 = *ops[0]->allReduceParams;
+            const auto& p1 = *ops[1]->allReduceParams;
+            if (p0.count != p1.count || p0.dataType != DataType::FP32 || p1.dataType != DataType::FP32 ||
+                p0.reduceOp != ReduceOp::SUM || p1.reduceOp != ReduceOp::SUM) {
+                return ProgressResult::ERROR;
+            }
+            if (!RunCudaDualAllReduce(static_cast<const float*>(p0.input),
+                                      static_cast<const float*>(p1.input),
+                                      static_cast<float*>(p0.output),
+                                      static_cast<float*>(p1.output),
+                                      p0.count)) {
+                return ProgressResult::ERROR;
+            }
+#else
+            return ProgressResult::ERROR;
+#endif
+        } else {
+            if (!RunDirectAllReduceN(ops)) {
+                return ProgressResult::ERROR;
+            }
+        }
+        for (CollComm* c : ranks) {
+            c->taskStream.pop_front();
+        }
+        return ProgressResult::IN_PROGRESS;
     }
 
     if (t0.type == MicroTaskType::REDUCE_SCATTER) {

@@ -26,6 +26,11 @@ enum class DataType {
     FP32
 };
 
+enum class BackendType {
+    CPU,
+    CUDA
+};
+
 enum class AllReducePhase {
     REDUCE_SCATTER,
     ALL_GATHER

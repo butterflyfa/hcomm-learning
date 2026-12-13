@@ -29,6 +29,7 @@ struct CommConfig {
     int rankSize = 0;                // 通信域总卡数
     std::size_t queueCapacity = 0;   // 环形队列容量
     bool asyncSubmitEnabled = false; // 是否开启异步提交模式
+    BackendType backend = BackendType::CPU; // 数据面执行后端：默认 CPU 模拟，可切 CUDA 真双卡
 };
 
 struct CollComm { // 单个 rank 本地持有的通信域状态
