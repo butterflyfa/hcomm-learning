@@ -9,8 +9,8 @@
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
 │  Control Plane（C++17 异步调度与容错引擎）                           │
-│  - op_type.h / coll_comm.h / coll_comm.cpp                         │
-│  - async_engine.h / async_engine.cpp                               │
+│  - include/{op_type,coll_comm,async_engine}.h                      │
+│  - src/{coll_comm,async_engine}.cpp                                │
 │  - 核心机制：4 游标定长环形队列 (reclaimHead/head/expand/tail)、     │
 │    滑动窗口算子展开、16KB 阈值算法选择 (OneShot vs Ring)、           │
 │    多线程异步提交/背压等待、OpRetry 故障重放恢复                      │
@@ -20,8 +20,9 @@
           ▼                                           ▼
 ┌───────────────────────────────┐   ┌────────────────────────────────┐
 │  CPU 模拟后端 & PyTorch 桥接   │   │  CUDA 真双卡数据面后端          │
-│  - N-Rank 泛化与余数切分       │   │  - cuda/cuda_backend.h/.cu     │
-│  - dp_bridge.cpp / dp.py      │   │  - 常驻 Pinned Memory 中转      │
+│  - N-Rank 泛化与余数切分       │   │  - include/cuda_backend.h      │
+│  - examples/dp_bridge.cpp     │   │  - src/cuda_backend.cu         │
+│  - examples/dp.py             │   │  - 常驻 Pinned Memory 中转      │
 │  - Windows / Linux 无卡可运行  │   │  - 双 Stream + cudaEvent 流水线 │
 └───────────────────────────────┘   └────────────────────────────────┘
 ```
@@ -30,17 +31,28 @@
 
 ## 2. 目录结构
 
-- `op_type.h`：算子、数据类型（`INT32`/`FP32`）、算法策略（`AUTO`/`ONESHOT`/`RING`）与后端类型定义
-- `coll_comm.h` / `coll_comm.cpp`：单卡通信域 `CollComm`、4 游标环形队列、算子展开、多卡微任务流推进与 `OpRetry` 恢复
-- `async_engine.h` / `async_engine.cpp`：常驻后台线程、`std::mutex` + `std::condition_variable` 异步提交与背压同步
-- `dp_bridge.cpp` / `dp.py`：面向 PyTorch 数据并行的 C++/Python 桥接示例
-- `main.cpp`：CPU 后端功能测试与 `OpRetry` 验证
-- `cuda/cuda_backend.h` / `cuda/cuda_backend.cu`：双卡非 P2P 拓扑下的 Pinned Memory + 多 Stream 分块全双工 AllReduce 后端
-- `cuda/test_hcomm_cuda.cu`：将 `AsyncEngine + OpRetry` 接入双卡 CUDA 后端的端到端测试与吞吐基准
-- `cuda/bench_vec_reduce.cu`：单卡 `float` 标量 vs `float4` 向量化 Reduce 显存带宽 Roofline 测试
-- `cuda/bench_dual_allreduce.cu`：双卡 64MB AllReduce 三阶段优化对比（Pageable 串行 → Pinned 并发 → 分块流水线）
-- `cuda/bench_tp_overlap.cu`：双卡 TP=2 推理 `cuBLAS SGEMM` + AllReduce 多流计算-通信重叠测试
-- `cuda/bench_nccl.py`：同环境 PyTorch + NCCL 官方通信基线测试
+```text
+hcomm-learning/
+├── include/                  # 公共头文件（控制面 + CUDA 后端接口）
+│   ├── op_type.h             # 算子、数据类型 (INT32/FP32)、算法策略与后端类型
+│   ├── coll_comm.h           # 通信域 CollComm 与 4 游标定长环形队列
+│   ├── async_engine.h        # 多线程异步引擎 AsyncEngine
+│   └── cuda_backend.h        # 双卡 CUDA 通信后端接口
+├── src/                      # 核心实现
+│   ├── coll_comm.cpp         # 算子展开、N-Rank 执行与 OpRetry 故障恢复
+│   ├── async_engine.cpp      # 后台线程、锁/条件变量背压同步
+│   └── cuda_backend.cu       # 双卡非 P2P Pinned Memory + 分块全双工流水线
+├── examples/                 # 示例与端到端测试
+│   ├── main.cpp              # CPU 后端功能与 OpRetry 测试
+│   ├── test_hcomm_cuda.cu    # AsyncEngine + OpRetry + 双卡 CUDA 端到端测试
+│   ├── dp_bridge.cpp         # PyTorch 数据并行 C++ 动态库桥接
+│   └── dp.py                 # PyTorch 数据并行验证脚本
+└── benchmarks/               # 双卡 RTX 3080 Ti 性能基准测试
+    ├── bench_vec_reduce.cu   # 单卡 float vs float4 显存带宽 Roofline 测试
+    ├── bench_dual_allreduce.cu # 双卡 64MB AllReduce V0/V1/V2 演进对比
+    ├── bench_tp_overlap.cu   # 双卡 TP=2 cuBLAS SGEMM + AllReduce 多流重叠
+    └── bench_nccl.py         # 同环境 PyTorch + NCCL 官方通信基线
+```
 
 ---
 
@@ -82,25 +94,27 @@
 ### CPU 后端（Linux / Windows MinGW）
 ```bash
 # Linux
-g++ -std=c++17 -O2 -Wall -Wextra -pthread main.cpp coll_comm.cpp async_engine.cpp -o hcomm_demo && ./hcomm_demo
+g++ -std=c++17 -O2 -Wall -Wextra -pthread -Iinclude \
+  examples/main.cpp src/coll_comm.cpp src/async_engine.cpp -o hcomm_demo && ./hcomm_demo
 
 # Windows (MinGW-W64)
-g++ -std=c++17 -O2 -Wall -Wextra -pthread -static main.cpp coll_comm.cpp async_engine.cpp -o hcomm_demo.exe
+g++ -std=c++17 -O2 -Wall -Wextra -pthread -static -Iinclude \
+  examples/main.cpp src/coll_comm.cpp src/async_engine.cpp -o hcomm_demo.exe
 ```
 
 ### 双卡 CUDA 后端（Linux + CUDA 12）
 ```bash
 # 1. HCOMM 控制面 + CUDA 后端端到端测试（含 OpRetry 与 64MB 吞吐）
-nvcc -std=c++17 -O3 -arch=sm_86 -DHCOMM_USE_CUDA -I. -Xcompiler -pthread \
-  coll_comm.cpp async_engine.cpp cuda/cuda_backend.cu cuda/test_hcomm_cuda.cu \
-  -o cuda/test_hcomm_cuda && ./cuda/test_hcomm_cuda
+nvcc -std=c++17 -O3 -arch=sm_86 -DHCOMM_USE_CUDA -Iinclude -Xcompiler -pthread \
+  src/coll_comm.cpp src/async_engine.cpp src/cuda_backend.cu examples/test_hcomm_cuda.cu \
+  -o examples/test_hcomm_cuda && ./examples/test_hcomm_cuda
 
 # 2. 双卡 AllReduce 三阶段性能对比
-nvcc -O3 -arch=sm_86 cuda/bench_dual_allreduce.cu -o cuda/bench_dual_allreduce && ./cuda/bench_dual_allreduce
+nvcc -O3 -arch=sm_86 benchmarks/bench_dual_allreduce.cu -o benchmarks/bench_dual_allreduce && ./benchmarks/bench_dual_allreduce
 
 # 3. 双卡 TP 计算-通信重叠实验
-nvcc -O3 -arch=sm_86 cuda/bench_tp_overlap.cu -lcublas -o cuda/bench_tp_overlap && ./cuda/bench_tp_overlap
+nvcc -O3 -arch=sm_86 benchmarks/bench_tp_overlap.cu -lcublas -o benchmarks/bench_tp_overlap && ./benchmarks/bench_tp_overlap
 
 # 4. PyTorch NCCL 基线
-torchrun --nproc_per_node=2 cuda/bench_nccl.py
+torchrun --nproc_per_node=2 benchmarks/bench_nccl.py
 ```

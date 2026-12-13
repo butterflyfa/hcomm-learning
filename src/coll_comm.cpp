@@ -1,6 +1,6 @@
 #include "coll_comm.h"
 #ifdef HCOMM_USE_CUDA
-#include "cuda/cuda_backend.h"
+#include "cuda_backend.h"
 #endif
 
 namespace {

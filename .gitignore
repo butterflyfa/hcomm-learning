@@ -1,0 +1,12 @@
+.vscode/
+*.exe
+*.dll
+*.so
+*.o
+*.out
+hcomm_demo
+examples/test_hcomm_cuda
+benchmarks/bench_vec_reduce
+benchmarks/bench_dual_allreduce
+benchmarks/bench_tp_overlap
+__pycache__/

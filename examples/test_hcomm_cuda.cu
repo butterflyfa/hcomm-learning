@@ -1,5 +1,5 @@
-#include "../async_engine.h"
-#include "../coll_comm.h"
+#include "async_engine.h"
+#include "coll_comm.h"
 #include "cuda_backend.h"
 
 #include <cuda_runtime.h>
